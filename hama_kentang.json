@@ -1,0 +1,37 @@
+{
+  "input": "Apa saja hama pada tanaman kentang",
+  "output": [
+    {
+      "nama_hama": "Nematoda sista kentang (Globodera spp.)",
+      "definisi": "Nematoda sista kentang adalah organisme mikroskopis yang hidup di dalam tanah dan menyerang akar tanaman kentang. Serangan hama ini menyebabkan kerusakan sistem perakaran, menghambat penyerapan air dan unsur hara, sehingga tanaman tumbuh kerdil, daun menguning, dan hasil umbi menurun secara signifikan."
+    },
+    {
+      "nama_hama": "Pengorok daun (Liriomyza sp.)",
+      "definisi": "Pengorok daun merupakan hama lalat kecil yang larvanya menggerek jaringan daun kentang dan membentuk lorong-lorong berkelok. Kerusakan daun akibat serangan ini mengganggu proses fotosintesis dan menyebabkan pertumbuhan tanaman terhambat."
+    },
+    {
+      "nama_hama": "Kutu daun persik (Myzus persicae)",
+      "definisi": "Kutu daun persik adalah hama pengisap cairan tanaman yang menyerang daun dan pucuk muda kentang. Hama ini menyebabkan daun menggulung, pertumbuhan tanaman terhambat, serta berperan sebagai vektor penular penyakit virus pada tanaman kentang."
+    },
+    {
+      "nama_hama": "Ulat penggerek umbi kentang (Phthorimaea operculella)",
+      "definisi": "Ulat penggerek umbi kentang adalah hama yang menyerang daun, batang, dan umbi kentang. Larvanya menggerek umbi sehingga menurunkan kualitas dan kuantitas hasil panen, baik di lapangan maupun selama penyimpanan."
+    },
+    {
+      "nama_hama": "Thrips (Thrips palmi)",
+      "definisi": "Thrips merupakan hama berukuran kecil yang mengisap cairan sel daun kentang. Serangannya menyebabkan daun berwarna keperakan, mengeriting, dan menghambat pertumbuhan tanaman, terutama pada fase awal pertumbuhan."
+    },
+    {
+      "nama_hama": "Kepik hijau (Empoasca sp.)",
+      "definisi": "Kepik hijau adalah hama pengisap cairan daun kentang. Gejala serangan berupa klorosis pada tulang daun, daun menguning dan mengeriting, serta pada serangan berat dapat menyebabkan daun mengering dan mati."
+    },
+    {
+      "nama_hama": "Belalang (Atractomorpha sp.)",
+      "definisi": "Belalang merupakan hama pemakan daun yang menyerang bagian tepi daun tanaman kentang. Serangan berat dapat menyebabkan daun rusak parah sehingga proses fotosintesis terganggu."
+    },
+    {
+      "nama_hama": "Kumbang daun kentang (Epilachna sp.)",
+      "definisi": "Kumbang daun kentang adalah hama yang menyerang daun dengan cara memakan jaringan daun dan meninggalkan bekas seperti jendela. Kerusakan daun yang berat dapat menurunkan pertumbuhan dan hasil tanaman kentang."
+    }
+  ]
+}

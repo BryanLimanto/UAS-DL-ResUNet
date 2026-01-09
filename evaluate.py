@@ -1,3 +1,10 @@
+"""
+Evaluation Script - Compare PSNR across 3 denoiser models
+
+Usage:
+    python evaluate.py --num_images 100
+"""
+
 import os
 import sys
 import argparse
@@ -5,238 +12,300 @@ import random
 from pathlib import Path
 
 import torch
+import torch.nn.functional as F
 import numpy as np
 from PIL import Image
 from tqdm import tqdm
 
-# --- 1. SETUP PATHS ---
-# Mendapatkan direktori root project
+# Add project paths
 PROJECT_ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(PROJECT_ROOT / 'models' / 'denoiser'))
+sys.path.insert(0, str(PROJECT_ROOT / 'models' / 'modified'))
 
-# Menambahkan path folder model agar Python bisa import class modelnya
-sys.path.insert(0, str(PROJECT_ROOT / 'models' / 'modified'))  # Untuk Plain & Res
-sys.path.insert(0, str(PROJECT_ROOT / 'models' / 'denoiser'))  # Untuk DRUNet
+from network_unet import UNetRes
+from dsc_unet import UNetResDSC
+from fpn_unet import UNetResFPN
+from unet_attention import UNetAttention
+from plain_unet import PlainUNet as UNetPlain
+from residual_unet import ResUNet as ResidualUNet
+from drunet_crossfield import DualTaskDRUNet
+import torch
 
-# --- 2. IMPORT MODEL ARCHITECTURES ---
-try:
-    from plain_unet import PlainUNet
-    from residual_unet import ResUNet
-    # DRUNet biasanya bernama UNetRes di dalam network_unet.py
-    from network_unet import UNetRes as DRUNet 
-except ImportError as e:
-    print(f"❌ Error Importing Models: {e}")
-    print("Pastikan file plain_unet.py, residual_unet.py, dan network_unet.py ada di folder models/")
-    sys.exit(1)
-
-# Device configuration
+# Device
 DEVICE = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 
+
 def compute_psnr(pred, target):
-    """Menghitung PSNR antara dua gambar numpy (range 0-1)."""
+    """Compute PSNR between two numpy arrays (0-1 range)."""
     mse = np.mean((pred - target) ** 2)
     if mse == 0:
         return float('inf')
     return 20 * np.log10(1.0) - 10 * np.log10(mse)
 
-def load_specific_models():
-    """
-    Memuat hanya 3 model spesifik yang diminta.
-    """
+
+def load_models():
+    """Load all models."""
     models = {}
-    
-    # --- DEFINISI PATH WEIGHTS ---
-    path_plain = PROJECT_ROOT / 'weights' / 'plain' / 'plain_denoiser_epoch20.pth'
-    path_res   = PROJECT_ROOT / 'weights' / 'residualblocks' / 'residual_denoiser_epoch20.pth'
-    path_drunet= PROJECT_ROOT / 'weights' / 'denoiser' / 'drunet_gray.pth'
+    # Helper: load checkpoint into model with filtering/adaptation
+    def load_checkpoint_to_model(model, weight_path):
+        model.to(DEVICE).eval() 
+        
+        if not (weight_path and Path(weight_path).exists()):
+            print(f"⚠️ Warning: Checkpoint not found at {weight_path}")
+            return False, []
 
-    print(f"Using Device: {DEVICE}")
-
-    # 1. LOAD PLAIN UNET (Epoch 20)
-    if path_plain.exists():
         try:
-            model = PlainUNet(in_nc=1, out_nc=1)
-            model.load_state_dict(torch.load(path_plain, map_location=DEVICE))
-            model.to(DEVICE).eval()
-            models['Plain (Ep 20)'] = {'model': model, 'type': 'simple'}
-            print(f"✅ Loaded: Plain (Ep 20)")
+            raw = torch.load(weight_path, map_location=DEVICE)
         except Exception as e:
-            print(f"❌ Gagal Load Plain: {e}")
-    else:
-        print(f"⚠️ File tidak ditemukan: {path_plain}")
+            print(f"⚠️ Error loading file: {e}")
+            return False, []
 
-    # 2. LOAD RESIDUAL UNET (Epoch 20)
-    if path_res.exists():
-        try:
-            model = ResUNet(in_nc=1, out_nc=1)
-            model.load_state_dict(torch.load(path_res, map_location=DEVICE))
-            model.to(DEVICE).eval()
-            models['Residual (Ep 20)'] = {'model': model, 'type': 'simple'}
-            print(f"✅ Loaded: Residual (Ep 20)")
-        except Exception as e:
-            print(f"❌ Gagal Load Residual: {e}")
-    else:
-        print(f"⚠️ File tidak ditemukan: {path_res}")
+        raw = torch.load(weight_path, map_location=DEVICE)
+        if isinstance(raw, dict):
+            if 'params' in raw:
+                state_dict = raw['params']
+            elif 'model_state_dict' in raw:
+                state_dict = raw['model_state_dict']
+            elif 'state_dict' in raw:
+                state_dict = raw['state_dict']
+            else:
+                state_dict = raw
+        else:
+            state_dict = raw
 
-    # 3. LOAD DRUNET (Baseline)
-    if path_drunet.exists():
-        try:
-            # DRUNet biasanya in_nc=2 (Image + Noise Map)
-            model = DRUNet(in_nc=2, out_nc=1) 
-            state_dict = torch.load(path_drunet, map_location=DEVICE)
-            # Handle jika state_dict dibungkus dalam 'params'
-            if 'params' in state_dict: state_dict = state_dict['params']
-            
-            model.load_state_dict(state_dict, strict=True)
-            model.to(DEVICE).eval()
-            models['DRUNet (Baseline)'] = {'model': model, 'type': 'drunet'}
-            print(f"✅ Loaded: DRUNet (Baseline)")
-        except Exception as e:
-            print(f"❌ Gagal Load DRUNet: {e}")
+        model_state = model.state_dict()
+        filtered = {}
+
+        def try_adapt(ck, target_shape):
+            try:
+                ts = tuple(target_shape)
+                if ck.ndim == 4 and len(ts) == 4:
+                    # conv weights: [out, in, kh, kw]
+                    if ck.shape[0] == ts[0] and ck.shape[2:] == ts[2:]:
+                        if ck.shape[1] == 1 and ts[1] > 1:
+                            return ck.repeat(1, ts[1], 1, 1)
+                if ck.ndim == 1 and len(ts) == 1:
+                    if ck.shape[0] == 1 and ts[0] > 1:
+                        return ck.repeat(ts[0])
+            except Exception:
+                return None
+            return None
+
+        for k, v in model_state.items():
+            if k in state_dict and state_dict[k].shape == v.shape:
+                filtered[k] = state_dict[k]
+            elif k in state_dict:
+                adapted = try_adapt(state_dict[k], v.shape)
+                if adapted is not None:
+                    filtered[k] = adapted
+
+        missing, unexpected = model.load_state_dict(filtered, strict=False)
+        model.to(DEVICE).eval()
+        return (len(missing) == 0), list(missing)
+
+    # Load models using compilation weights
+    compilation = PROJECT_ROOT / 'weights' / 'compilation'
+
+    # Baseline (DRUNet)
+    print('Loading Baseline...')
+    baseline = UNetRes(in_nc=2, out_nc=1, nc=[64, 128, 256, 512], nb=4, act_mode='R')
+    # Prefer original denoiser weights if present (better match)
+    denoiser_path = PROJECT_ROOT / 'weights' / 'denoiser' / 'drunet_gray.pth'
+    if denoiser_path.exists():
+        ok, missing = load_checkpoint_to_model(baseline, denoiser_path)
+        print(f"  Baseline loaded from denoiser/ (missing: {len(missing)})")
     else:
-        print(f"⚠️ File tidak ditemukan: {path_drunet}")
+        ok, missing = load_checkpoint_to_model(baseline, compilation / 'model_drunet_final.pth')
+        print(f"  Baseline loaded from compilation (missing: {len(missing)})")
+    models['Baseline'] = baseline
+
+    # DSC
+    print('Loading DSC...')
+    dsc = UNetResDSC(in_nc=2, out_nc=1, nc=[64,128,256,512], nb=4, act_mode='R')
+    ok, missing = load_checkpoint_to_model(dsc, compilation / 'dsc_best.pth')
+    print(f"  DSC loaded - missing: {len(missing)}")
+    models['DSC'] = dsc
+
+    # FPN
+    print('Loading FPN...')
+    fpn = UNetResFPN(in_nc=2, out_nc=1, nc=[64,128,256,512], nb=4, act_mode='R')
+    ok, missing = load_checkpoint_to_model(fpn, compilation / 'fpn_best.pth')
+    print(f"  FPN loaded - missing: {len(missing)}")
+    models['FPN'] = fpn
+
+    # FPN Phase1
+    print('Loading FPN-Phase1...')
+    fpn1 = UNetResFPN(in_nc=2, out_nc=1, nc=[64,128,256,512], nb=4, act_mode='R')
+    ok, missing = load_checkpoint_to_model(fpn1, compilation / 'fpn_phase1_best.pth')
+    print(f"  FPN-Phase1 loaded - missing: {len(missing)}")
+    models['FPN-Phase1'] = fpn1
+
+    # Attention
+    print('Loading Attention...')
+    att = UNetAttention(in_nc=2, out_nc=1, nc=[64,128,256,512], nb=4, act_mode='R')
+    ok, missing = load_checkpoint_to_model(att, compilation / 'att_best_final.pth')
+    print(f"  Attention loaded - missing: {len(missing)}")
+    models['Attention'] = att
+
+    # Plain
+    print('Loading Plain...')
+    plain = UNetPlain(in_nc=1, out_nc=1)
+    ok, missing = load_checkpoint_to_model(plain, compilation / 'plain_denoiser_epoch20.pth')
+    print(f"  Plain loaded - missing: {len(missing)}")
+    models['Plain'] = plain
+
+    # Residual
+    print('Loading Residual...')
+    residual = ResidualUNet(in_nc=1, out_nc=1)
+    ok, missing = load_checkpoint_to_model(residual, compilation / 'residual_denoiser_epoch20.pth')
+    print(f"  Residual loaded - missing: {len(missing)}")
+    models['Residual'] = residual
+
+    # DRUNet CrossField (dual-task)
+    print('Loading DRUNet-CF...')
+    drunet_cf = DualTaskDRUNet()
+    ok, missing = load_checkpoint_to_model(drunet_cf, compilation / 'cross_field-controlled.pth')
+    print(f"  DRUNet-CF loaded - missing: {len(missing)}")
+    models['DRUNet-CF'] = drunet_cf
 
     return models
 
+
 @torch.no_grad()
-def denoise(model_info, noisy_np, sigma_val):
-    """
-    Fungsi inferensi yang menangani perbedaan input antara model biasa dan DRUNet.
-    """
-    model = model_info['model']
-    model_type = model_info['type']
+def denoise_image(model, noisy, noise_level):
+    """Denoise a single image."""
+    h, w = noisy.shape
     
-    # Pre-process image: (H,W) -> (1,1,H,W) Tensor
-    noisy_tensor = torch.from_numpy(noisy_np).float().unsqueeze(0).unsqueeze(0).to(DEVICE)
-
-    if model_type == 'drunet':
-        # DRUNet butuh Noise Map channel tambahan
-        # Membuat map konstan berisi nilai sigma
-        sigma_map = torch.full_like(noisy_tensor, sigma_val).to(DEVICE)
-        inputs = torch.cat([noisy_tensor, sigma_map], dim=1) # Concat channel -> (1, 2, H, W)
-    else:
-        # Plain & Residual cuma butuh gambar
-        inputs = noisy_tensor
-
-    # Pad jika dimensi tidak habis dibagi 8 (Opsional, untuk keamanan U-Net)
-    h, w = inputs.shape[2], inputs.shape[3]
+    # Pad to divisible by 8
     pad_h = (8 - h % 8) % 8
     pad_w = (8 - w % 8) % 8
-    if pad_h or pad_w:
-        inputs = torch.nn.functional.pad(inputs, (0, pad_w, 0, pad_h), mode='reflect')
-
-    # Inference
-    output = model(inputs)
-
-    # Unpad & Convert kembali ke Numpy
-    if isinstance(output, list): output = output[0] # Handle jika output list
-    output = output[:, :, :h, :w]
+    if pad_h > 0 or pad_w > 0:
+        noisy = np.pad(noisy, ((0, pad_h), (0, pad_w)), mode='reflect')
     
-    return output.squeeze().cpu().numpy().clip(0, 1)
+    # Create input according to model's expected input channels.
+    # Infer expected input channels by finding the first conv weight in model parameters.
+    expected_in = 1
+    for name, param in model.named_parameters():
+        if param.ndim == 4:  # conv weight
+            expected_in = param.shape[1]
+            break
 
-def evaluate(test_dir, models, num_images, noise_levels):
-    # Cari gambar
-    exts = ['*.png', '*.jpg', '*.jpeg', '*.bmp']
-    image_paths = []
-    for ext in exts:
-        image_paths.extend(list(Path(test_dir).glob(ext)))
+    noise_map = np.full_like(noisy, noise_level / 255.0)
+    if expected_in == 2:
+        input_tensor = np.stack([noisy, noise_map], axis=0)
+        input_tensor = torch.from_numpy(input_tensor).float().unsqueeze(0).to(DEVICE)
+    elif expected_in == 1:
+        input_tensor = torch.from_numpy(noisy.astype(np.float32)).float().unsqueeze(0).unsqueeze(0).to(DEVICE)
+    else:
+        # Fallback: if model expects 3 channels, replicate grayscale into 3 channels
+        if expected_in == 3:
+            stacked = np.stack([noisy, noisy, noisy], axis=0)
+            input_tensor = torch.from_numpy(stacked).float().unsqueeze(0).to(DEVICE)
+        else:
+            # Generic: pad or truncate channels as needed (use noisy + noise_map then repeat)
+            base = np.stack([noisy, noise_map], axis=0)
+            if expected_in > 2:
+                reps = (expected_in + 1) // 2
+                tiled = np.tile(base, (reps, 1, 1))[:expected_in]
+                input_tensor = torch.from_numpy(tiled).float().unsqueeze(0).to(DEVICE)
+            else:
+                input_tensor = torch.from_numpy(base[:expected_in].astype(np.float32)).float().unsqueeze(0).to(DEVICE)
     
-    if not image_paths:
-        print("❌ Tidak ada gambar di folder test.")
-        return {}
+    # Denoise
+    output = model(input_tensor)
+    # If model returns tuple (denoised, colorized), take first
+    if isinstance(output, (tuple, list)):
+        output = output[0]
+    result = output.squeeze().cpu().numpy()
+    
+    # Crop
+    result = result[:h, :w]
+    return np.clip(result, 0, 1)
 
-    # Ambil sampel acak jika gambar terlalu banyak
+
+def evaluate(test_dir, models, num_images=100, noise_levels=[15, 25, 50]):
+    """Evaluate all models on test images."""
+    
+    # Get image paths
+    image_paths = list(Path(test_dir).glob('*.jpg'))
     if len(image_paths) > num_images:
         image_paths = random.sample(image_paths, num_images)
-
-    print(f"\n🚀 Memulai Evaluasi pada {len(image_paths)} gambar...")
     
-    # Struktur data hasil: results[Model][Sigma] = [psnr1, psnr2, ...]
-    results = {name: {sigma: [] for sigma in noise_levels} for name in models.keys()}
-    results['Noisy'] = {sigma: [] for sigma in noise_levels} # Baseline Noisy
-
-    for img_path in tqdm(image_paths, desc="Processing"):
-        # Load Image & Convert Gray
-        img_pil = Image.open(img_path).convert('L')
-        img_np = np.array(img_pil).astype(np.float32) / 255.0
+    print(f"\nEvaluating on {len(image_paths)} images...")
+    
+    results = {name: {nl: [] for nl in noise_levels} for name in models.keys()}
+    
+    for img_path in tqdm(image_paths, desc="Evaluating"):
+        # Load image
+        img = Image.open(img_path).convert('L')
+        clean = np.array(img).astype(np.float32) / 255.0
         
-        # Resize jika terlalu besar (opsional, untuk mempercepat evaluasi)
-        if img_np.shape[0] > 512:
-            img_pil = img_pil.resize((512, 512))
-            img_np = np.array(img_pil).astype(np.float32) / 255.0
-
-        for sigma in noise_levels:
-            sigma_val = sigma / 255.0
+        # Resize if too large
+        if clean.shape[0] > 256 or clean.shape[1] > 256:
+            img = img.resize((256, 256), Image.BILINEAR)
+            clean = np.array(img).astype(np.float32) / 255.0
+        
+        for noise_level in noise_levels:
+            # Add noise
+            sigma = noise_level / 255.0
+            noise = np.random.randn(*clean.shape).astype(np.float32) * sigma
+            noisy = np.clip(clean + noise, 0, 1)
             
-            # Tambah Noise
-            noise = np.random.randn(*img_np.shape).astype(np.float32) * sigma_val
-            noisy_np = np.clip(img_np + noise, 0, 1)
-            
-            # 1. Hitung PSNR Noisy (Tanpa Denoising)
-            psnr_noisy = compute_psnr(noisy_np, img_np)
-            results['Noisy'][sigma].append(psnr_noisy)
-            
-            # 2. Evaluasi Setiap Model
-            for name, model_info in models.items():
-                denoised = denoise(model_info, noisy_np, sigma_val)
-                psnr = compute_psnr(denoised, img_np)
-                results[name][sigma].append(psnr)
-
+            for name, model in models.items():
+                denoised = denoise_image(model, noisy, noise_level)
+                psnr = compute_psnr(denoised, clean)
+                results[name][noise_level].append(psnr)
+    
     return results
 
-def print_table(results, noise_levels):
-    if not results: return
 
-    print("\n" + "="*70)
-    print(f"{'MODEL COMPARISON':^70}")
-    print("="*70)
+def print_results(results, noise_levels):
+    """Print results table."""
+    print("\n" + "="*60)
+    print("PSNR Results (dB) - Higher is Better")
+    print("="*60)
     
     # Header
-    header = f"{'Model Name':<25} |"
-    for sigma in noise_levels:
-        header += f"  σ={sigma:<3} |"
+    header = f"{'Model':<15}"
+    for nl in noise_levels:
+        header += f" | σ={nl:<4}"
+    header += " | Average"
     print(header)
-    print("-" * 70)
+    print("-"*60)
     
-    # Helper print row
-    def print_row(name, data):
-        row = f"{name:<25} |"
-        for sigma in noise_levels:
-            avg_psnr = np.mean(data[sigma])
-            row += f" {avg_psnr:.2f} |"
+    # Data rows
+    for name, nl_results in results.items():
+        row = f"{name:<15}"
+        avg_all = []
+        for nl in noise_levels:
+            avg = np.mean(nl_results[nl])
+            avg_all.append(avg)
+            row += f" | {avg:>5.2f}"
+        row += f" | {np.mean(avg_all):>5.2f}"
         print(row)
-
-
-    # 2. Print Model Saya (Plain & Res)
-    if 'Plain (Ep 20)' in results:
-        print_row("Plain U-Net (Ep 20)", results['Plain (Ep 20)'])
-    if 'Residual (Ep 20)' in results:
-        print_row("Residual U-Net (Ep 20)", results['Residual (Ep 20)'])
-
-    # 3. Print DRUNet
-    print("-" * 70)
-    if 'DRUNet (Baseline)' in results:
-        print_row("DRUNet (Baseline)", results['DRUNet (Baseline)'])
     
+    print("="*60)
+
 
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument('--test_dir', type=str, default='data_filtered/test', help='Path folder gambar test')
-    parser.add_argument('--num_images', type=int, default=100, help='Jumlah gambar yang dites')
-    parser.add_argument('--noise_levels', type=int, nargs='+', default=[15, 25, 50], help='Level noise (sigma)')
+    parser = argparse.ArgumentParser(description='Evaluate denoiser models')
+    parser.add_argument('--test_dir', type=str, default='data_filtered/test',
+                        help='Directory with test images')
+    parser.add_argument('--num_images', type=int, default=100)
+    parser.add_argument('--noise_levels', type=int, nargs='+', default=[15, 25, 50])
     args = parser.parse_args()
-
-    # 1. Load 3 Model Spesifik
-    models = load_specific_models()
     
-    if len(models) == 0:
-        print("❌ Tidak ada model yang berhasil dimuat. Cek path weights.")
-        return
-
-    # 2. Jalankan Evaluasi
+    print(f"Using device: {DEVICE}")
+    
+    # Load models
+    models = load_models()
+    
+    # Evaluate
     results = evaluate(args.test_dir, models, args.num_images, args.noise_levels)
+    
+    # Print results
+    print_results(results, args.noise_levels)
 
-    # 3. Tampilkan Tabel
-    print_table(results, args.noise_levels)
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()
